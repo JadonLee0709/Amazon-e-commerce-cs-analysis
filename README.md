@@ -160,5 +160,50 @@
 - `delivery_status`가 `is_returned`와 겹쳐 지연 → 반품 분석이 불가능했음 (0번 참고)
 - 합성 데이터이므로 실제 시장 패턴을 반영하지 않을 수 있음
 - 판매량 분석은 주문 건수 기준이며, 수량이나 매출 기준 결과와는 다를 수 있음
-- 예정: MySQL로 배송 기간별 반품률을 다시 계산해 Python 결과와 교차검증
-- 예정: 브랜드·월별·판매자 평점·지역·할인율 판매량 분석을 SQL로 집계해 Python 결과와 비교
+- MySQL 교차검증은 아래 "SQL 교차검증" 참고 (반품률·판매량 집계를 SQL로 다시 계산해 pandas 결과와 비교)
+- 예정: 실제 데이터(100만 건)로 교차검증을 돌린 결과를 이 README에 기록
+
+
+---
+
+## SQL 교차검증 (MySQL)
+Python(pandas)으로 낸 집계 결과를 MySQL에서 SQL로 다시 계산해서 같은 값이 나오는지 확인한다.
+t-test, 카이제곱, 로지스틱 회귀 같은 검정은 SQL로 하지 않고, 그 바탕이 되는 **집계값**(반품률, 평균, 주문 건수, 1위 항목)을 비교한다.
+
+### 폴더 구성
+| 파일 | 역할 |
+|---|---|
+| `sql/01_schema.sql` | `amazon_cs` DB와 `orders` 테이블 생성 (분석에 쓰는 10개 열만) |
+| `sql/02_return_analysis.sql` | 반품 분석 집계 (README 0, 1~3, 5번) |
+| `sql/03_sales_analysis.sql` | 판매량 분석 집계 (README 6~10번, CTE와 윈도우 함수 사용) |
+| `scripts/load_to_mysql.py` | CSV → MySQL 적재 (날짜 text → DATE, True/False → 1/0 변환) |
+| `scripts/cross_check.py` | 각 SQL 쿼리 결과와 pandas 결과를 비교해 PASS / FAIL 출력 |
+| `scripts/db_config.py` | CSV 경로와 MySQL 접속 정보를 환경변수에서 읽음 |
+
+### 실행 방법
+```bash
+pip install -r requirements.txt
+
+# 1) 테이블 만들기
+mysql -u root -p < sql/01_schema.sql
+
+# 2) CSV 경로와 비밀번호 지정 (컴퓨터마다 경로가 달라서 환경변수로 받음)
+export AMAZON_CSV=/users/ihyeonho/Py_project/Amazon_e_commerce/data/amazon_e_commerce.csv
+export MYSQL_PASSWORD=비밀번호   # MYSQL_USER, MYSQL_HOST, MYSQL_PORT, MYSQL_DB도 바꿀 수 있음 (기본 root, 127.0.0.1, 3306, amazon_cs)
+
+# 3) 적재 후 교차검증
+python scripts/load_to_mysql.py
+python scripts/cross_check.py
+```
+SQL 파일은 MySQL Workbench나 `mysql` 클라이언트에서 쿼리 하나씩 직접 실행해 볼 수도 있다.
+
+### 비교하는 집계 (12개)
+- 반품: delivery_status 교차표, 반품/비반품 그룹 평균, 배송 기간별·평점 구간별·카테고리별 반품률
+- 판매량: 브랜드별 판매량, 월별 1위 카테고리와 월별 주문 건수, 판매자 평점 구간별 판매량, 지역별 주문 건수와 1위 브랜드, 카테고리별 평균 할인율
+
+### 구현 메모
+- 반품률은 `SUM(is_returned) * 100.0 / COUNT(*)` 로 계산함. MySQL에서 정수 열의 `AVG()`는 소수 4자리로 잘려 pandas와 미세하게 달라질 수 있기 때문
+- 판매자 평점 구간은 pandas `pd.cut(bins=5)`와 같도록 `CASE WHEN`으로 (2.5, 3.0] ~ (4.5, 5.0] 5개 구간을 만듦
+- 월별·지역별 1위는 `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY 건수 DESC, 이름)` 으로 구함. 동점이면 이름 순으로 앞선 것을 1위로 해서 pandas `idxmax`와 기준을 맞춤
+- `YEAR_MONTH`는 MySQL 예약어라 열 이름을 `order_month`로 씀
+- 테스트용 가상 데이터(6만 건)로 MariaDB 10.11에서 12개 모두 PASS 확인함. 실제 데이터 결과는 추후 기록
